@@ -1,6 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import { TwitterApi } from "twitter-api-v2";
@@ -88,6 +89,7 @@ app.post("/api/publish", async (req, res) => {
     subreddit,
     twitterEnabled,
     redditEnabled,
+    attachedMedia,
     customTwitter,
     customReddit,
   } = req.body;
@@ -125,7 +127,39 @@ app.post("/api/publish", async (req, res) => {
       // We do f"{title}\n\n{body[:200]}..." but check if text itself is within 280 chars first.
       const tweetText = `${title}\n\n${body.length > 200 ? body.substring(0, 197) + "..." : body}`;
 
-      const tweetResult = await client.v2.tweet(tweetText);
+      let mediaIds: string[] = [];
+      if (attachedMedia && attachedMedia.length > 0) {
+        for (const media of attachedMedia) {
+          try {
+            const base64Data = media.base64;
+            // Extract pure base64 code (ignoring data URL prefix)
+            const commaIndex = base64Data.indexOf(",");
+            const pureBase64 = commaIndex !== -1 ? base64Data.slice(commaIndex + 1) : base64Data;
+            
+            const buffer = Buffer.from(pureBase64, "base64");
+            const tempFilePath = path.join(os.tmpdir(), `sprouto_upload_${Date.now()}_${media.name}`);
+            
+            await fs.promises.writeFile(tempFilePath, buffer);
+            const mediaId = await client.v1.uploadMedia(tempFilePath);
+            mediaIds.push(mediaId);
+            
+            // Delete temp file after upload
+            await fs.promises.unlink(tempFilePath).catch(() => {});
+          } catch (uploadErr: any) {
+            console.error(`Failed to upload Twitter media item (${media.name}):`, uploadErr);
+          }
+        }
+      }
+
+      let tweetResult;
+      if (mediaIds.length > 0) {
+        tweetResult = await client.v2.tweet({
+          text: tweetText,
+          media: { media_ids: mediaIds as any }
+        });
+      } else {
+        tweetResult = await client.v2.tweet(tweetText);
+      }
       results.twitter = {
         success: true,
         id: tweetResult.data.id,
@@ -247,9 +281,66 @@ app.post("/api/publish", async (req, res) => {
   });
 });
 
+// Helper to strip HTML tags and extract readable text
+function cleanHtmlToText(html: string): string {
+  let text = html;
+  // Strip head, style, and script tags completely
+  text = text.replace(/<head[^>]*>[\s\S]*?<\/head>/gi, "");
+  text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
+  text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
+  text = text.replace(/<svg[^>]*>[\s\S]*?<\/svg>/gi, "");
+  text = text.replace(/<nav[^>]*>[\s\S]*?<\/nav>/gi, "");
+  text = text.replace(/<footer[^>]*>[\s\S]*?<\/footer>/gi, "");
+  // Replace HTML tags with space
+  text = text.replace(/<[^>]+>/g, " ");
+  // Normalize whitespace
+  text = text.replace(/\s+/g, " ").trim();
+  return text.substring(0, 15000); // Limit context size
+}
+
+// 2.5 Web Scraping / Crawler Endpoint
+app.post("/api/crawl", async (req, res) => {
+  const { url } = req.body;
+
+  if (!url) {
+    return res.status(400).json({ error: "A URL is required to scrape." });
+  }
+
+  try {
+    const fetchResponse = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36 SproutoCrawler/1.0",
+      },
+    });
+
+    if (!fetchResponse.ok) {
+      throw new Error(`Failed to fetch URL. HTTP status: ${fetchResponse.status}`);
+    }
+
+    const contentType = fetchResponse.headers.get("content-type") || "";
+    let contentText = "";
+
+    if (contentType.includes("application/json")) {
+      const json = await fetchResponse.json();
+      contentText = JSON.stringify(json, null, 2);
+    } else {
+      const html = await fetchResponse.text();
+      contentText = cleanHtmlToText(html);
+    }
+
+    res.json({
+      url,
+      text: contentText,
+    });
+  } catch (error: any) {
+    console.error("Scraping failed:", error);
+    res.status(500).json({ error: error.message || "Failed to retrieve content from the URL." });
+  }
+});
+
 // 3. AI Drafting Endpoint
 app.post("/api/ai/draft", async (req, res) => {
-  const { prompt } = req.body;
+  const { prompt, groundingContext } = req.body;
 
   if (!prompt) {
     return res.status(400).json({ error: "A topic or prompt is required for the AI draft." });
@@ -260,7 +351,7 @@ app.post("/api/ai/draft", async (req, res) => {
   }
 
   try {
-    const systemInstruction = `You are a professional social media marketing assistant. Your job is to draft content for both Twitter (X) and Reddit based on a single topic or prompt.
+    const systemInstruction = `You are a professional social media marketing assistant. Your job is to draft content for both Twitter (X) and Reddit based on a single topic or prompt, heavily grounded in any provided reference material (like documentation, changelogs, or articles).
 You must output a strictly formatted JSON object with exactly three properties:
 - "title": A catchy, attention-grabbing title suitable for a blog post or Reddit post. It should be concise and professional.
 - "tweet": A short-form version of the content optimized for Twitter. It MUST be under 240 characters to leave room for formatting. It should use professional tone, custom emoji accents (at most 2), and include highly relevant hashtags if appropriate.
@@ -268,9 +359,14 @@ You must output a strictly formatted JSON object with exactly three properties:
 
 Ensure your entire output is valid JSON matching this schema. Avoid any extra formatting outside the JSON codeblock. Do not include markdown code ticks around the JSON output, just plain valid JSON text.`;
 
+    let userMessage = `Draft a post for the following topic: ${prompt}`;
+    if (groundingContext) {
+      userMessage += `\n\nReference Material/Context to ground the draft on:\n${groundingContext}`;
+    }
+
     const response = await ai.models.generateContent({
       model: "gemini-3.5-flash",
-      contents: `Draft a post for the following topic: ${prompt}`,
+      contents: userMessage,
       config: {
         systemInstruction,
         responseMimeType: "application/json",

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Twitter,
   Sparkles,
@@ -17,7 +17,13 @@ import {
   FileText,
   ChevronRight,
   HelpCircle,
-  Info
+  Info,
+  Globe,
+  Paperclip,
+  Image,
+  Video,
+  Download,
+  Plus
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { CredentialsStatus, HistoryItem } from "./types";
@@ -73,6 +79,22 @@ export default function App() {
   const [showCustomCreds, setShowCustomCreds] = useState(false);
   const [copiedText, setCopiedText] = useState<string | null>(null);
 
+  // Crawling & Grounding States
+  const [crawlUrl, setCrawlUrl] = useState("");
+  const [crawlLoading, setCrawlLoading] = useState(false);
+  const [crawlError, setCrawlError] = useState("");
+  const [groundingContext, setGroundingContext] = useState("");
+
+  // Attached media states
+  interface AttachedFile {
+    id: string;
+    name: string;
+    type: string;
+    size: number;
+    url: string;
+  }
+  const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
+
   // Fetch status and history on mount
   useEffect(() => {
     const init = async () => {
@@ -112,6 +134,30 @@ export default function App() {
     } else {
       setHistoryList([]);
     }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files) {
+      const filesArray = Array.from(e.target.files) as File[];
+      const newFiles = filesArray.map(file => ({
+        id: Math.random().toString(36).substring(2, 9),
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        url: URL.createObjectURL(file)
+      }));
+      setAttachedFiles(prev => [...prev, ...newFiles]);
+    }
+  };
+
+  const removeAttachedFile = (id: string) => {
+    setAttachedFiles(prev => {
+      const target = prev.find(f => f.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.url);
+      }
+      return prev.filter(f => f.id !== id);
+    });
   };
 
   const fetchHistory = async () => {
@@ -179,8 +225,8 @@ export default function App() {
     setTimeout(() => setPublishMessage(null), 3000);
   };
 
-  const handleAiDraftClientSide = async (prompt: string, apiKey: string) => {
-    const systemInstruction = `You are a professional social media marketing assistant. Your job is to draft content for both Twitter (X) and Reddit based on a single topic or prompt.
+  const handleAiDraftClientSide = async (prompt: string, apiKey: string, context?: string) => {
+    const systemInstruction = `You are a professional social media marketing assistant. Your job is to draft content for both Twitter (X) and Reddit based on a single topic or prompt, heavily grounded in any provided reference material (like documentation, changelogs, or articles).
 You must output a strictly formatted JSON object with exactly three properties:
 - "title": A catchy, attention-grabbing title suitable for a blog post or Reddit post. It should be concise and professional.
 - "tweet": A short-form version of the content optimized for Twitter. It MUST be under 240 characters to leave room for formatting. It should use professional tone, custom emoji accents (at most 2), and include highly relevant hashtags if appropriate.
@@ -190,6 +236,11 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${apiKey}`;
     
+    let textPrompt = `Draft a post for the following topic: ${prompt}`;
+    if (context) {
+      textPrompt += `\n\nReference Material/Context to ground the draft on:\n${context}`;
+    }
+
     const response = await fetch(url, {
       method: "POST",
       headers: {
@@ -198,7 +249,7 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
       body: JSON.stringify({
         contents: [{
           parts: [{
-            text: `Draft a post for the following topic: ${prompt}`
+            text: textPrompt
           }]
         }],
         systemInstruction: {
@@ -238,12 +289,12 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
         if (!activeGeminiKey) {
           throw new Error("Gemini API key is not configured. Please go to the 'Credentials & API Setup' tab to enter your free key for static serverless mode.");
         }
-        data = await handleAiDraftClientSide(aiPrompt, activeGeminiKey);
+        data = await handleAiDraftClientSide(aiPrompt, activeGeminiKey, groundingContext);
       } else {
         const res = await fetch("/api/ai/draft", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ prompt: aiPrompt }),
+          body: JSON.stringify({ prompt: aiPrompt, groundingContext }),
         });
         
         if (!res.ok) {
@@ -263,6 +314,54 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
     } finally {
       setAiLoading(false);
     }
+  };
+
+  const handleCrawlUrl = async () => {
+    if (!crawlUrl.trim()) return;
+    setCrawlLoading(true);
+    setCrawlError("");
+    try {
+      if (isServerlessMode) {
+        throw new Error("Direct web crawling is restricted in static browser mode due to CORS safety. However, you can paste your documentation or changelog text directly into the 'Grounding Context' field below!");
+      }
+
+      const res = await fetch("/api/crawl", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: crawlUrl }),
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || "Failed to crawl the URL");
+      }
+
+      const data = await res.json();
+      setGroundingContext(data.text || "");
+      setPublishMessage({ type: "success", text: "Successfully crawled and loaded document context! Gemini will now use this to ground your draft." });
+      setTimeout(() => setPublishMessage(null), 5000);
+    } catch (err: any) {
+      setCrawlError(err.message || "An error occurred while crawling.");
+    } finally {
+      setCrawlLoading(false);
+    }
+  };
+
+  const fileToBase64 = (fileUrl: string): Promise<string> => {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const response = await fetch(fileUrl);
+        const blob = await response.blob();
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          resolve(reader.result as string);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      } catch (e) {
+        reject(e);
+      }
+    });
   };
 
   const handlePublish = async () => {
@@ -286,17 +385,37 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
     setPublishLoading(true);
     setPublishMessage(null);
 
-    const payload = {
-      title,
-      body,
-      subreddit,
-      twitterEnabled,
-      redditEnabled,
-      customTwitter: showCustomCreds && customTwitter.consumerKey ? customTwitter : undefined,
-      customReddit: showCustomCreds && customReddit.clientId ? customReddit : undefined,
-    };
-
     try {
+      // Convert attachments to base64 for server delivery
+      const attachedMedia = await Promise.all(
+        attachedFiles.map(async (file) => {
+          try {
+            const base64Data = await fileToBase64(file.url);
+            return {
+              name: file.name,
+              type: file.type,
+              base64: base64Data,
+            };
+          } catch (e) {
+            console.error("Failed to convert file to base64:", file.name, e);
+            return null;
+          }
+        })
+      );
+
+      const filteredMedia = attachedMedia.filter((m) => m !== null);
+
+      const payload = {
+        title,
+        body,
+        subreddit,
+        twitterEnabled,
+        redditEnabled,
+        attachedMedia: filteredMedia,
+        customTwitter: showCustomCreds && customTwitter.consumerKey ? customTwitter : undefined,
+        customReddit: showCustomCreds && customReddit.clientId ? customReddit : undefined,
+      };
+
       const res = await fetch("/api/publish", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -549,20 +668,28 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
             {/* Editor Side (7 cols) */}
             <div className="lg:col-span-7 space-y-6">
               {/* Gemini AI Writer Card */}
-              <div className="bg-gradient-to-br from-blue-950/20 to-slate-950/40 border border-blue-500/20 rounded-2xl p-5 shadow-lg shadow-blue-950/10 relative overflow-hidden glass-panel">
+              <div className="bg-gradient-to-br from-blue-950/20 to-slate-950/40 border border-blue-500/20 rounded-2xl p-5 shadow-lg shadow-blue-950/10 relative overflow-hidden glass-panel space-y-4">
                 <div className="absolute top-0 right-0 w-32 h-32 bg-blue-500/5 rounded-full -mr-16 -mt-16 blur-3xl"></div>
-                <div className="flex items-center gap-2 mb-3 relative z-10">
-                  <div className="p-1 bg-blue-600 text-white rounded-lg glow-blue">
-                    <Sparkles className="w-4 h-4" />
+                <div className="flex items-center justify-between relative z-10">
+                  <div className="flex items-center gap-2">
+                    <div className="p-1 bg-blue-600 text-white rounded-lg glow-blue">
+                      <Sparkles className="w-4 h-4" />
+                    </div>
+                    <h3 className="text-xs font-display font-bold text-blue-400 uppercase tracking-widest">
+                      Gemini AI Co-Writer
+                    </h3>
                   </div>
-                  <h3 className="text-xs font-display font-bold text-blue-400 uppercase tracking-widest">
-                    Gemini AI Co-Writer
-                  </h3>
+                  {groundingContext && (
+                    <span className="text-[10px] bg-blue-500/10 border border-blue-500/20 text-blue-400 px-2 py-0.5 rounded-full font-bold">
+                      Grounded
+                    </span>
+                  )}
                 </div>
-                <p className="text-xs text-slate-400 mb-4 relative z-10 leading-relaxed">
+                <p className="text-xs text-slate-400 relative z-10 leading-relaxed">
                   Brainstorming? Enter your topic, product name, or website URL and let Gemini draft the optimal catchy tweet and rich Reddit Markdown body for you.
                 </p>
 
+                {/* Primary Topic Prompt input */}
                 <div className="flex gap-2 relative z-10">
                   <input
                     type="text"
@@ -570,13 +697,13 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
                     onChange={(e) => setAiPrompt(e.target.value)}
                     placeholder="e.g. How we migrated from REST to gRPC API and saw a 3x speedup"
                     disabled={aiLoading}
-                    className="flex-1 px-4 py-2.5 bg-black/40 border border-white/10 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:opacity-50 text-white placeholder-slate-500"
+                    className="flex-1 px-4 py-2.5 bg-black/40 border border-white/10 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:opacity-50 text-white placeholder-slate-500 font-sans"
                     onKeyDown={(e) => e.key === "Enter" && handleAiDraft()}
                   />
                   <button
                     onClick={handleAiDraft}
                     disabled={aiLoading || !aiPrompt.trim()}
-                    className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-900/20 glow-blue flex items-center justify-center gap-2 min-h-[44px] cursor-pointer disabled:opacity-50"
+                    className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-900/20 glow-blue flex items-center justify-center gap-2 min-h-[44px] cursor-pointer disabled:opacity-50 shrink-0"
                   >
                     {aiLoading ? (
                       <RefreshCw className="w-4 h-4 animate-spin" />
@@ -585,6 +712,72 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
                     )}
                     Draft
                   </button>
+                </div>
+
+                {/* Scraper / Grounding Section */}
+                <div className="border-t border-white/5 pt-3.5 mt-2 space-y-3 relative z-10">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1">
+                      <Globe className="w-3.5 h-3.5 text-blue-400" />
+                      Advanced: Ground with Docs / Changelog
+                    </span>
+                    {groundingContext && (
+                      <button
+                        onClick={() => setGroundingContext("")}
+                        className="text-[10px] text-rose-400 hover:underline cursor-pointer"
+                      >
+                        Clear context
+                      </button>
+                    )}
+                  </div>
+
+                  <p className="text-[10px] text-slate-500 leading-normal">
+                    Ground Gemini's draft in real documentation! Paste a URL to scrape, or write/paste release notes manually below.
+                  </p>
+
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                        <Globe className="w-3.5 h-3.5 text-slate-600" />
+                      </span>
+                      <input
+                        type="url"
+                        placeholder="e.g. https://github.com/facebook/react/releases"
+                        value={crawlUrl}
+                        onChange={(e) => setCrawlUrl(e.target.value)}
+                        className="w-full pl-9 pr-4 py-2 bg-black/30 border border-white/10 rounded-lg text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500 placeholder-slate-600"
+                      />
+                    </div>
+                    <button
+                      onClick={handleCrawlUrl}
+                      disabled={crawlLoading || !crawlUrl.trim()}
+                      className="px-3 py-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white font-semibold rounded-lg text-xs cursor-pointer transition-all flex items-center gap-1 disabled:opacity-50 shrink-0"
+                    >
+                      {crawlLoading ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
+                      Scrape URL
+                    </button>
+                  </div>
+
+                  {crawlError && (
+                    <div className="text-[10px] bg-rose-950/20 text-rose-400 p-2 rounded-lg border border-rose-900/20 leading-relaxed font-sans">
+                      ⚠️ {crawlError}
+                    </div>
+                  )}
+
+                  {/* Manual / Scraped Grounding Context Box */}
+                  <div className="space-y-1">
+                    <div className="flex justify-between items-center text-[10px] text-slate-500">
+                      <span>Grounding Context (Reference Material)</span>
+                      <span>{groundingContext.length} chars</span>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={groundingContext}
+                      onChange={(e) => setGroundingContext(e.target.value)}
+                      placeholder="Paste changelogs, API docs, release notes, or let the crawler populate this. Gemini will base its entire draft directly on this text!"
+                      className="w-full px-3 py-2 bg-black/30 border border-white/10 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-300 placeholder-slate-600 font-mono"
+                    />
+                  </div>
                 </div>
 
                 {aiError && (
@@ -703,6 +896,79 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
                     className="w-full px-4 py-3 bg-black/20 border border-white/10 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-white font-sans"
                     placeholder="Write your long-form announcement here..."
                   />
+                </div>
+
+                {/* Media Attachments Section */}
+                <div className="space-y-2 border-t border-white/5 pt-4">
+                  <div className="flex justify-between items-center">
+                    <label className="text-xs font-semibold uppercase tracking-widest text-slate-500 flex items-center gap-1">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      Attach Photos & Videos
+                    </label>
+                    <span className="text-[10px] text-slate-500">
+                      Supports PNG, JPG, WEBP, MP4 (Max 4 files)
+                    </span>
+                  </div>
+
+                  {/* Dropzone/Browse Zone */}
+                  <div className="relative border border-dashed border-white/10 hover:border-blue-500/50 rounded-xl p-4 bg-black/20 transition-all text-center flex flex-col items-center justify-center group cursor-pointer">
+                    <input
+                      type="file"
+                      multiple
+                      accept="image/*,video/*"
+                      onChange={handleFileChange}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    />
+                    <div className="p-2.5 bg-white/5 rounded-xl group-hover:scale-105 transition-all text-slate-400 group-hover:text-blue-400 mb-2">
+                      <Image className="w-5 h-5" />
+                    </div>
+                    <p className="text-xs font-medium text-slate-300">
+                      Click to upload photos or videos
+                    </p>
+                    <p className="text-[10px] text-slate-500 mt-0.5">
+                      or drag and drop them here
+                    </p>
+                  </div>
+
+                  {/* Attachment Previews */}
+                  {attachedFiles.length > 0 && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3">
+                      {attachedFiles.map((file) => (
+                        <div key={file.id} className="relative group rounded-xl overflow-hidden border border-white/10 bg-black/40 aspect-square flex flex-col">
+                          {file.type.startsWith("image/") ? (
+                            <img
+                              src={file.url}
+                              alt={file.name}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900 text-slate-400 relative">
+                              <Video className="w-6 h-6 text-slate-500 mb-1" />
+                              <span className="text-[10px] px-1 font-mono truncate max-w-full text-center">{file.name}</span>
+                              <video src={file.url} className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none" muted playsInline />
+                            </div>
+                          )}
+
+                          {/* Hover action bar */}
+                          <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-all flex items-center justify-center gap-2">
+                            <button
+                              onClick={() => removeAttachedFile(file.id)}
+                              className="p-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg cursor-pointer transition-all shadow-md"
+                              title="Delete attachment"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Size label */}
+                          <div className="absolute bottom-1 left-1 bg-black/75 px-1.5 py-0.5 rounded text-[9px] font-mono text-slate-300">
+                            {(file.size / 1024 / 1024).toFixed(2)} MB
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Custom Credentials overrides warning/drawer */}
@@ -905,6 +1171,23 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
                           <span>{body.length > 200 ? body.substring(0, 197) + "..." : body}</span>
                         </div>
 
+                        {/* Twitter Media Grid */}
+                        {attachedFiles.length > 0 && (
+                          <div className={`mt-3 rounded-2xl overflow-hidden border border-white/10 grid gap-1 bg-black/40 ${
+                            attachedFiles.length === 1 ? "grid-cols-1" : "grid-cols-2"
+                          }`}>
+                            {attachedFiles.map((file) => (
+                              <div key={file.id} className="relative aspect-video overflow-hidden">
+                                {file.type.startsWith("image/") ? (
+                                  <img src={file.url} alt={file.name} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                                ) : (
+                                  <video src={file.url} className="w-full h-full object-cover" controls muted />
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
                         {/* Post Limit Warning */}
                         {isTweetOverlimit && (
                           <div className="mt-3 p-2.5 bg-rose-950/20 border border-rose-900/30 rounded-lg text-rose-400 text-xs flex items-center gap-1.5">
@@ -990,6 +1273,24 @@ Ensure your entire output is valid JSON matching this schema. Avoid any extra fo
                       {/* Reddit Body Text (Formatted simulation) */}
                       <div className="mt-3 text-sm text-slate-300 space-y-3 leading-relaxed break-words font-sans bg-black/40 p-3 rounded-xl border border-white/10">
                         <p className="whitespace-pre-wrap">{body}</p>
+
+                        {/* Reddit Attached Media Previews */}
+                        {attachedFiles.length > 0 && (
+                          <div className="mt-4 space-y-3 pt-3 border-t border-white/5">
+                            <span className="text-[10px] uppercase tracking-wider font-bold text-slate-500 block">Attached Media</span>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {attachedFiles.map((file) => (
+                                <div key={file.id} className="rounded-lg overflow-hidden border border-white/10 bg-black/20 relative aspect-video">
+                                  {file.type.startsWith("image/") ? (
+                                    <img src={file.url} alt={file.name} referrerPolicy="no-referrer" className="w-full h-full object-contain" />
+                                  ) : (
+                                    <video src={file.url} className="w-full h-full object-contain" controls muted />
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       {/* Reddit Thread Footer */}
