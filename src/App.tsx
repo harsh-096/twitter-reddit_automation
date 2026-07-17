@@ -188,7 +188,7 @@ You must output a strictly formatted JSON object with exactly three properties:
 
 Ensure your entire output is valid JSON matching this schema. Avoid any extra formatting outside the JSON codeblock. Do not include markdown code ticks around the JSON output, just plain valid JSON text.`;
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${apiKey}`;
     
     const response = await fetch(url, {
       method: "POST",
