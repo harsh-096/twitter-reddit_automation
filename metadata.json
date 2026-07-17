@@ -1,0 +1,6 @@
+{
+  "name": "Social Media Cross-Publisher",
+  "description": "An automated cross-publishing engine that prepares, drafts with AI, and publishes updates to Twitter/X and Subreddits simultaneously with scheduled automation resources.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
